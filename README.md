@@ -2,7 +2,7 @@
 
 <img src="docs/images/frame_boxes.gif" width="420" align="right" alt="A frame in ETABS: a box of real size forms at each beam-column joint in turn; a close-up shows one joint step by step">
 
-PZ Box gives each beam-column joint of a steel frame in ETABS a real size.
+PZ Box gives each eligible beam-column joint of a steel frame in ETABS a real size.
 ETABS models a joint as one point, so beams and columns run to the joint
 centre. PZ Box puts a box of stiff members at the joint instead: as wide as the
 column and as tall as the beam. Beams then end at the column faces and columns
@@ -13,7 +13,10 @@ ETABS's own panel-zone option (Assign > Joint > Panel Zone) uses the Scissors
 model, a spring at the joint point, so it leaves no box in the model. With PZ
 Box the boxes are part of the ETABS model, and a script that moves the model to
 OpenSees can take them along. The box members are stiff: PZ Box builds the
-geometry of the Krawinkler model, not its panel-zone springs.
+geometry of the Krawinkler model, not its panel-zone springs, and it does not
+model or check the beam-column connections. This version boxes planar
+joints, where the beams that carry moment all lie in one plane;
+[Joints it leaves alone](#joints-it-leaves-alone) lists the joints it skips.
 
 It runs from the ETABS Tools menu (a plugin) or from the command line. By
 default it works on a saved copy of the model and leaves your file unchanged.
@@ -22,8 +25,8 @@ default it works on a saved copy of the model and leaves your file unchanged.
 
 For every joint it can box, PZ Box:
 
-1. adds the box: eight points and eight stiff members around the joint (more
-   points when beams of different depth meet one column face);
+1. adds the box: eight points and eight stiff members around the joint (with
+   the top-flush box, more points where a beam is shallower than the box);
 2. moves the beam ends to the column faces and the column ends to the top and
    bottom of the box. ETABS keeps each member's name, section and assignments;
 3. moves the loads on the cut lengths to the box points on the member's
@@ -59,13 +62,20 @@ sections.
 
 ## Joints it leaves alone
 
+PZ Box reads each joint from the model: its geometry, the section depths and
+the end releases. A beam carries moment at a joint when its M3 moment is not
+released there; how the real connection is made plays no part.
+
 A joint is skipped, and the report says why, when it is a support, has a brace
 or other inclined member, has no column below it, has two columns above or
-below it, has moment-connected beams from two directions (a 3D joint: this
-version boxes planar joints), has every beam pinned, or has a rotated beam or
-column. With the centred box it also skips joints that carry an area, a link,
-or a pinned beam from the other direction; the top-flush box keeps these on the
-joint.
+below it, has beams that carry moment from two directions (a 3D joint: this
+version boxes planar joints), has every beam pinned, has a beam rotated about
+its own axis or a column turned at an angle to the frame line (columns on
+their strong or weak axis are boxed), or has a section whose depth it cannot
+read (it reads I, channel, tube, pipe, rectangular, circular and general
+sections). With the centred box it also skips joints that carry an area, a
+link, or a pinned beam from the other direction; the top-flush box keeps these
+on the joint.
 
 ## Install
 
