@@ -7,4 +7,4 @@ top and bottom of the box, as in the Krawinkler panel-zone model that is common
 in OpenSees.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"

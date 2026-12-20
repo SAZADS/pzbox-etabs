@@ -1,6 +1,6 @@
 # PZ Box for ETABS
 
-<img src="docs/images/joint_steps.gif" width="420" align="right" alt="One joint in ETABS, step by step: the original joint, the box, the beams and the columns moved to the box">
+<img src="docs/images/frame_boxes.gif" width="420" align="right" alt="A frame in ETABS: a box of real size forms at each beam-column joint in turn; a close-up shows one joint step by step">
 
 PZ Box gives each beam-column joint of a steel frame in ETABS a real size.
 ETABS models a joint as one point, so beams and columns run to the joint
@@ -26,12 +26,17 @@ For every joint it can box, PZ Box:
    points when beams of different depth meet one column face);
 2. moves the beam ends to the column faces and the column ends to the top and
    bottom of the box. ETABS keeps each member's name, section and assignments;
-3. moves the loads on the cut lengths to the box points, so each load pattern
-   keeps its total;
-4. moves the self-weight and mass of the cut lengths to the box points
-   (optional, on by default), so the model keeps its weight and mass;
-5. with the centred box, moves the old joint's loads, mass, diaphragm and
-   groups to the top of the box and deletes the old point;
+3. moves the loads on the cut lengths to the box points on the member's
+   line, split by the lever rule so that each load keeps its total and its
+   moment. Line loads in projected directions count with the share ETABS
+   applies along the member;
+4. moves the self-weight and mass of the cut lengths to the box points in
+   the same way (optional, on by default), so the model keeps its weight and
+   mass where they were;
+5. with the centred box, shares the old joint's loads, mass, diaphragm and
+   groups between the two box points at its level, W and E, and deletes the
+   old point. The top of the box lies half a beam depth above the floor, and
+   ETABS counts it in the storey above;
 6. has ETABS re-read its beam and column connectivity tables, unchanged, so
    that it also draws each moved member from its new ends. Without this step
    ETABS 22 analyses the members correctly but keeps drawing them to the old
@@ -39,7 +44,7 @@ For every joint it can box, PZ Box:
    and group table is compared before and after this step;
 7. reads the model back and checks it: every point and member where it should
    be, nothing still attached to an old joint, every load pattern's total
-   unchanged, and no point lying inside a member.
+   force and moment unchanged, and no point lying inside a member.
 
 The box members get their own section, PZBOX_RIGID: no weight, no mass, no
 design, and 100 times the largest area and moment of inertia of the members
@@ -66,7 +71,7 @@ joint.
 
 You need Windows, ETABS 22 (tested on 22.7.0) and Python 3.8 or later.
 
-1. Download `PZBox_ETABS_1.0.0.zip` from the [Releases](../../releases) page
+1. Download `PZBox_ETABS_1.0.1.zip` from the [Releases](../../releases) page
    and unzip it anywhere, for example to `C:\PZBox`. The plugin,
    `plugin\PZBoxPlugin.dll`, is already built in the zip. With the source code
    instead, build it once with `plugin\build_plugin.bat`: it uses the C#
@@ -139,7 +144,8 @@ undo it), `--pid N` (attach to that ETABS when several are open).
 
 - **centred** (default): the box is centred on the joint, so the beam axis
   meets the column face at mid-height of the box. The old joint point is
-  deleted after it hands its loads, mass, diaphragm and groups to the box.
+  deleted after it hands its loads, mass, diaphragm and groups to the two box
+  points at its level.
 - **top_flush**: the top of the box is at the floor level, where ETABS draws
   the top of the beams, and each beam connects at its own centroid level. The
   old joint stays as the top middle point of the box. Both ends of every beam
@@ -190,6 +196,15 @@ Auto, which the API sets by default, ETABS left out the weight of the beam
 offsets inside the columns, and that copy of the demo frame came out 0.3 %
 lighter, with periods 0.1 to 0.2 % shorter.
 
+A load check on the same frame puts every kind of load ETABS allows on beams,
+columns and joints on it: uniform, trapezoidal and partial line loads, point
+loads, loads in local axes and in projected directions, moment loads, lateral
+loads, loads that lie inside a joint, with and without a floor diaphragm. For
+every load pattern the boxed model gives the same base reactions, forces and
+moments, as the original model. Beam end moments agree with the copy with
+rigid end offsets within 2 %: ETABS keeps the axial shortening of a column
+inside its rigid zones, and the box does not.
+
 ## Good to know
 
 - ETABS says "Plugin completed successfully" as soon as the PZ Box window
@@ -204,3 +219,6 @@ lighter, with periods 0.1 to 0.2 % shorter.
 ## Licence
 
 MIT. Copyright (c) 2026 Sina Azad.
+
+ETABS is a trademark of Computers and Structures, Inc. PZ Box is not
+affiliated with or endorsed by Computers and Structures, Inc.

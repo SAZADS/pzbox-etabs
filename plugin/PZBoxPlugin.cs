@@ -22,7 +22,7 @@ namespace PZBoxPlugin
 {
     public class cPlugin : cPluginContract
     {
-        const string Version = "1.0.0";
+        const string Version = "1.0.1";
         const string Title = "PZ Box";
 
         public int Info(ref string Text)

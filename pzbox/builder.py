@@ -7,12 +7,19 @@ Order of work:
    moved onto the box (``EditFrame.ChangeConnectivity`` keeps each member's
    name and assignments);
 3. loads on the shortened members: the part over the remaining length stays
-   on the member, the part over the removed length goes to the box point
-   where the member now ends;
-4. self-weight and mass of the removed lengths, to the same points (optional,
-   on by default), so the model weighs what it weighed before;
+   on the member; the part over the removed length, which lies inside the
+   box, goes to the box points on the member's old axis, split by the lever
+   rule so that it keeps its total and its moment (the box is stiff, so this
+   is the same load); a moment load goes to the point where the member now
+   ends. Line loads in projected directions count with the share that ETABS
+   applies along the member;
+4. self-weight and mass of the removed lengths, to the same points in the
+   same way (optional, on by default), so the model weighs what it weighed
+   before and its centre of mass stays where it was;
 5. centred placement only: the old joint point hands its loads, mass,
-   diaphragm and groups to the box's N point and is deleted;
+   diaphragm and groups to the two box points at its own level, W and E (its
+   midpoint), half to each, and is deleted. N and S lie half a beam depth
+   above and below, and ETABS counts N in the storey above;
 6. ETABS re-reads its beam and column connectivity tables, unchanged, so that
    it also draws the moved members from their new end points (after
    ``ChangeConnectivity`` it analyses them correctly but keeps drawing them to
@@ -61,6 +68,7 @@ class BuildResult:
     checks: List[Tuple[str, bool, str]] = field(default_factory=list)
     load_totals: Dict[str, Dict[str, List[float]]] = field(default_factory=dict)
     added_self_weight: Dict[str, float] = field(default_factory=dict)  # pattern -> N (downward)
+    added_self_weight_at: List[Tuple[str, str, float]] = field(default_factory=list)  # (pattern, point, N)
     redraw: Optional[Tuple[bool, str]] = None   # (nothing else changed, detail)
 
     @property
@@ -76,6 +84,37 @@ def _direction(load: Dict, frame) -> Optional[g.Vec]:
     if csys not in ("global", "local") and direction not in (10, 11):
         return None
     return GLOBAL_DIRECTIONS.get(direction)
+
+
+def _load_vector(load: Dict, frame, line_load: bool) -> Optional[g.Vec]:
+    """Global vector of one unit of ``load`` along the member (None: unknown axes).
+
+    A line load in a projected direction acts along the member with the
+    factor from ``geometry.projection_factor`` (ETABS takes projected
+    directions for line loads only).
+    """
+
+    direction = _direction(load, frame)
+    if direction is None:
+        return None
+    if line_load:
+        direction = g.scale(direction, g.projection_factor(int(load["dir"]), g.sub(frame.xj, frame.xi)))
+    return direction
+
+
+def _end_plans(plan: Plan) -> Dict[Tuple[str, str], JointPlan]:
+    """(member, "i" or "j") -> the joint whose box that end of the member now meets."""
+
+    return {(end.frame, end.end): jp for jp in plan.joints for end in jp.member_ends}
+
+
+def _stations(jp: Optional[JointPlan], change: MemberChange, tol: float) -> List[Tuple[float, str]]:
+    """Box points of ``jp`` on the member's old axis: (mm from the old I end, point name)."""
+
+    if jp is None:
+        return []
+    axis = g.sub(change.old_xj, change.old_xi)
+    return [(s, jp.names[tag]) for s, tag in g.axis_stations(jp.box.points, change.old_xi, axis, tol)]
 
 
 def build(
@@ -104,10 +143,11 @@ def build(
         "no weight, no mass.")
 
     # Everything that will move is read before the first change.
+    ref = _reference_point(plan)
     before_loads = {name: etabs.frame_distributed_loads(name) for name in plan.changes}
     before_point_loads = {name: etabs.frame_point_loads(name) for name in plan.changes}
     totals_before = _load_totals(snapshot, plan.changes, before_loads, before_point_loads, plan, etabs,
-                                 joint_forces_only_at_old=True)
+                                 joint_forces_only_at_old=True, ref=ref)
 
     joints = list(plan.joints)
     if first:
@@ -155,9 +195,9 @@ def build(
         step(jp, "done")
 
     totals_after = _load_totals(snapshot, plan.changes, None, None, plan, etabs,
-                                joint_forces_only_at_old=False)
+                                joint_forces_only_at_old=False, ref=ref)
     result.load_totals = {"before": totals_before, "after": totals_after}
-    _checks(etabs, plan, snapshot, result, totals_before, totals_after)
+    _checks(etabs, plan, snapshot, result, totals_before, totals_after, ref)
     etabs.refresh()
     result.seconds = time.perf_counter() - started
     return result
@@ -185,6 +225,8 @@ def _member_settings(etabs: Etabs, plan: Plan, snapshot: Snapshot, result: Build
 
 def _move_loads(etabs: Etabs, plan: Plan, snapshot: Snapshot, distributed: Dict[str, List[Dict]],
                 point_loads: Dict[str, List[Dict]], result: BuildResult) -> None:
+    ends = _end_plans(plan)
+    tol = max(float(plan.settings.tolerance), 1.0e-3)
     for name, change in plan.changes.items():
         frame = snapshot.frames[name]
         items = distributed.get(name, [])
@@ -193,49 +235,69 @@ def _move_loads(etabs: Etabs, plan: Plan, snapshot: Snapshot, distributed: Dict[
             continue
         for pattern in sorted({str(x["pattern"]) for x in items} | {str(x["pattern"]) for x in points}):
             etabs.delete_frame_loads(name, pattern)
-        lost: Dict[Tuple[str, str], List[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
+        stations = {end: _stations(ends.get((name, end)), change, tol) for end in ("i", "j")}
+        new_end = {"i": change.new_i, "j": change.new_j}
+        lost: Dict[Tuple[str, str], List[float]] = defaultdict(lambda: [0.0] * 6)
 
-        def add_lost(pattern: str, point: str, amount: float, load: Dict) -> None:
-            if abs(amount) <= 0.0:
-                return
-            direction = _direction(load, frame)
-            if int(load["type"]) != 1 or direction is None:
+        def place(pattern: str, end: str, load: Dict, amount: float,
+                  shares: Optional[Dict[str, float]], line_load: bool) -> None:
+            vec = _load_vector(load, frame, line_load)
+            if vec is None:
                 result.warnings.append(
-                    f"{name}, pattern {pattern}: a moment load or a load in coordinate system "
-                    f"{load['csys']} on the removed length was dropped ({amount:.4g}).")
+                    f"{name}, pattern {pattern}: a load in coordinate system {load['csys']} on the "
+                    f"removed length was dropped ({amount:.4g}).")
                 return
-            vec = lost[(pattern, point)]
-            for k in range(3):
-                vec[k] += amount * direction[k]
+            if int(load["type"]) != 1:      # a moment acts the same anywhere on the stiff box
+                shares, first = {new_end[end]: amount}, 3
+            else:
+                first = 0
+                if shares is None:
+                    shares = {new_end[end]: amount}
+                    result.warnings.append(
+                        f"{name}, pattern {pattern}: the load on the removed length at the "
+                        f"{end.upper()} end was put at {new_end[end]} (no box points on the member's axis).")
+            for point, share in shares.items():
+                row = lost[(pattern, point)]
+                for k in range(3):
+                    row[first + k] += share * vec[k]
 
         for load in items:
+            pattern = str(load["pattern"])
             split = g.split_line_load(float(load["d1"]), float(load["d2"]), float(load["v1"]),
                                       float(load["v2"]), change.keep_from, change.keep_to)
             if split.kept is not None:
                 d1, d2, v1, v2 = split.kept
-                etabs.add_distributed_load(name, str(load["pattern"]), int(load["type"]),
+                etabs.add_distributed_load(name, pattern, int(load["type"]),
                                            int(load["dir"]), d1, d2, v1, v2, str(load["csys"]))
-            add_lost(str(load["pattern"]), change.new_i, split.lost_start, load)
-            add_lost(str(load["pattern"]), change.new_j, split.lost_end, load)
+            for end, piece in (("i", split.start_piece), ("j", split.end_piece)):
+                if piece is None or (piece[2] == 0.0 and piece[3] == 0.0):
+                    continue
+                place(pattern, end, load, g.piece_resultant(piece),
+                      g.line_load_shares(stations[end], piece), line_load=True)
         for load in points:
-            d = float(load["d"])
-            if d < change.keep_from:
-                add_lost(str(load["pattern"]), change.new_i, float(load["v"]), load)
-            elif d > change.keep_to:
-                add_lost(str(load["pattern"]), change.new_j, float(load["v"]), load)
-            else:
-                etabs.add_frame_point_load(name, str(load["pattern"]), int(load["type"]),
-                                           int(load["dir"]), d - change.keep_from,
-                                           float(load["v"]), str(load["csys"]))
-        for (pattern, point), vec in sorted(lost.items()):
-            if max(abs(v) for v in vec) > 0.0:
-                etabs.add_point_force(point, pattern, [vec[0], vec[1], vec[2], 0.0, 0.0, 0.0])
+            pattern = str(load["pattern"])
+            d, value = float(load["d"]), float(load["v"])
+            if change.keep_from <= d <= change.keep_to:
+                etabs.add_frame_point_load(name, pattern, int(load["type"]), int(load["dir"]),
+                                           d - change.keep_from, value, str(load["csys"]))
+                continue
+            if value == 0.0:
+                continue
+            end = "i" if d < change.keep_from else "j"
+            fractions = g.point_load_shares(stations[end], d)
+            shares = None if fractions is None else {p: f * value for p, f in fractions.items()}
+            place(pattern, end, load, value, shares, line_load=False)
+        for (pattern, point), row in sorted(lost.items()):
+            if max(abs(v) for v in row) > 0.0:
+                etabs.add_point_force(point, pattern, row)
                 result.loads_moved += 1
 
 
 def _keep_weight_and_mass(etabs: Etabs, plan: Plan, snapshot: Snapshot, result: BuildResult) -> None:
     patterns = etabs.self_weight_patterns()
     source = etabs.mass_source()
+    ends = _end_plans(plan)
+    tol = max(float(plan.settings.tolerance), 1.0e-3)
     for name, change in plan.changes.items():
         frame = snapshot.frames[name]
         section = snapshot.sections.get(frame.section)
@@ -246,19 +308,28 @@ def _keep_weight_and_mass(etabs: Etabs, plan: Plan, snapshot: Snapshot, result: 
         mods = etabs.frame_modifiers(name)
         per_mm_weight = section.area * section.unit_weight * mods[7]
         per_mm_mass = section.area * section.unit_mass * mods[6]
-        for point, length in ((change.new_i, change.cut_start), (change.new_j, change.cut_end)):
-            if length <= 1e-9:
+        length = change.old_length
+        for end, a, b in (("i", 0.0, change.cut_start), ("j", length - change.cut_end, length)):
+            if b - a <= 1e-9:
                 continue
-            for pattern, multiplier in patterns.items():
-                force = per_mm_weight * length * multiplier
-                if force:
-                    etabs.add_point_force(point, pattern, [0.0, 0.0, -force, 0.0, 0.0, 0.0])
-                    result.self_weight_moved += 1
-                    result.added_self_weight[pattern] = result.added_self_weight.get(pattern, 0.0) + force
-            if source.get("elements", True) and per_mm_mass * length > 0.0:
-                m = per_mm_mass * length
-                etabs.add_point_mass(point, [m, m, m, 0.0, 0.0, 0.0])
-                result.masses_moved += 1
+            # Lengths of member that each box point carries, by the lever rule.
+            shares = g.line_load_shares(_stations(ends.get((name, end)), change, tol), (a, b, 1.0, 1.0))
+            if shares is None:
+                shares = {change.new_i if end == "i" else change.new_j: b - a}
+            for point, carried in sorted(shares.items()):
+                if carried <= 1e-9:
+                    continue
+                for pattern, multiplier in patterns.items():
+                    force = per_mm_weight * carried * multiplier
+                    if force:
+                        etabs.add_point_force(point, pattern, [0.0, 0.0, -force, 0.0, 0.0, 0.0])
+                        result.self_weight_moved += 1
+                        result.added_self_weight[pattern] = result.added_self_weight.get(pattern, 0.0) + force
+                        result.added_self_weight_at.append((pattern, point, force))
+                if source.get("elements", True) and per_mm_mass * carried > 0.0:
+                    m = per_mm_mass * carried
+                    etabs.add_point_mass(point, [m, m, m, 0.0, 0.0, 0.0])
+                    result.masses_moved += 1
 
 
 def _redraw(etabs: Etabs, plan: Plan, result: BuildResult, log: Callable[[str], None]) -> None:
@@ -288,26 +359,42 @@ def _redraw(etabs: Etabs, plan: Plan, result: BuildResult, log: Callable[[str], 
 
 
 def _retire_old_joints(etabs: Etabs, plan: Plan, result: BuildResult) -> None:
+    """Centred placement: W and E, at the old joint's level and with it as their
+    midpoint, take over its loads and mass (half each: same total, same moment,
+    same centre of mass), its diaphragm and its groups.
+
+    The diaphragm goes to both: two points at one level take no stiffness from
+    the box, and the beams that meet them stay tied to the floor as before.
+    """
+
     for jp in plan.joints:
-        old, new = jp.joint, jp.names["N"]
-        if old == new:
+        old = jp.joint
+        if jp.names["N"] == old:            # top flush: the old joint is the box's N point
             continue
-        for row in etabs.point_forces(old):
-            etabs.add_point_force(new, row["pattern"], row["values"], row["csys"])
-        for pattern in sorted({row["pattern"] for row in etabs.point_forces(old)}):
+        heirs = (jp.names["W"], jp.names["E"])
+        rows = etabs.point_forces(old)
+        for row in rows:
+            half = [0.5 * v for v in row["values"]]
+            for point in heirs:
+                etabs.add_point_force(point, row["pattern"], half, row["csys"])
+        for pattern in sorted({row["pattern"] for row in rows}):
             etabs.delete_point_forces(old, pattern)
         mass = etabs.point_mass(old)
         if any(abs(v) > 0.0 for v in mass):
-            etabs.add_point_mass(new, mass)
+            for point in heirs:
+                etabs.add_point_mass(point, [0.5 * v for v in mass])
             etabs.add_point_mass(old, [0.0] * 6, replace=True)
+            result.masses_moved += 1
         option, name = etabs.diaphragm(old)
         if option == 3 and name:
-            etabs.set_diaphragm(new, 3, name)
+            for point in heirs:
+                etabs.set_diaphragm(point, 3, name)
             etabs.set_diaphragm(old, 1, "")
-            jp.notes.append(f"diaphragm {name} moved to {new}")
+            jp.notes.append(f"diaphragm {name} moved to {heirs[0]} and {heirs[1]}")
         for group in etabs.point_groups(old):
             if group.lower() != "all":
-                etabs.assign_group("point", new, group)
+                for point in heirs:
+                    etabs.assign_group("point", point, group)
         if etabs.point_connectivity(old):
             result.warnings.append(f"Old joint {old} still has objects attached; it was kept.")
         elif etabs.delete_point(old):
@@ -315,46 +402,84 @@ def _retire_old_joints(etabs: Etabs, plan: Plan, result: BuildResult) -> None:
 
 
 # --------------------------------------------------------------------------- #
+def _reference_point(plan: Plan) -> g.Vec:
+    origins = [jp.box.origin for jp in plan.joints]
+    return tuple(sum(o[k] for o in origins) / max(1, len(origins)) for k in range(3))  # type: ignore[return-value]
+
+
+def _point_positions(plan: Plan) -> Dict[str, g.Vec]:
+    positions: Dict[str, g.Vec] = {}
+    for jp in plan.joints:
+        positions[jp.joint] = jp.box.origin
+        for tag, xyz in jp.box.points:
+            positions[jp.names[tag]] = xyz
+    return positions
+
+
 def _load_totals(snapshot: Snapshot, changes: Dict[str, MemberChange],
                  distributed: Optional[Dict[str, List[Dict]]],
                  point_loads: Optional[Dict[str, List[Dict]]], plan: Plan, etabs: Etabs,
-                 joint_forces_only_at_old: bool) -> Dict[str, List[float]]:
-    """Global force resultant by load pattern over the members and joints involved."""
+                 joint_forces_only_at_old: bool, ref: g.Vec) -> Dict[str, List[float]]:
+    """Force and moment resultants, by load pattern, of the loads on the members and joints involved.
 
-    totals: Dict[str, List[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
-    for name in changes:
+    Global axes; moments about ``ref``. Member loads count where they act on
+    the member's original axis: after the build, a kept load at s from the
+    new I end counts at keep_from + s, so a top-flush beam moved down to its
+    centroid compares like for like.
+    """
+
+    totals: Dict[str, List[float]] = defaultdict(lambda: [0.0] * 6)
+    zero = (0.0, 0.0, 0.0)
+
+    def add(pattern: str, at: g.Vec, force: g.Vec, moment: g.Vec) -> None:
+        row = totals[pattern]
+        lever = g.cross(g.sub(at, ref), force)
+        for k in range(3):
+            row[k] += force[k]
+            row[3 + k] += lever[k] + moment[k]
+
+    for name, change in changes.items():
         frame = snapshot.frames[name]
+        axis = g.unit(g.sub(change.old_xj, change.old_xi))
+        shift = 0.0 if distributed is not None else change.keep_from
         items = distributed[name] if distributed is not None else etabs.frame_distributed_loads(name)
         points = point_loads[name] if point_loads is not None else etabs.frame_point_loads(name)
         for load in items:
-            direction = _direction(load, frame)
-            if int(load["type"]) != 1 or direction is None:
+            vec = _load_vector(load, frame, line_load=True)
+            if vec is None:
                 continue
-            amount = 0.5 * (float(load["v1"]) + float(load["v2"])) * (float(load["d2"]) - float(load["d1"]))
-            for k in range(3):
-                totals[str(load["pattern"])][k] += amount * direction[k]
+            piece = (shift + float(load["d1"]), shift + float(load["d2"]), float(load["v1"]), float(load["v2"]))
+            amount = g.piece_resultant(piece)
+            if int(load["type"]) != 1:
+                add(str(load["pattern"]), ref, zero, g.scale(vec, amount))
+            else:
+                add(str(load["pattern"]), change.old_xi, g.scale(vec, amount),
+                    g.scale(g.cross(axis, vec), g.piece_first_moment(piece)))
         for load in points:
-            direction = _direction(load, frame)
-            if int(load["type"]) != 1 or direction is None:
+            vec = _load_vector(load, frame, line_load=False)
+            if vec is None:
                 continue
-            for k in range(3):
-                totals[str(load["pattern"])][k] += float(load["v"]) * direction[k]
-    joints = set()
-    for jp in plan.joints:
-        joints.add(jp.joint)
-        if not joint_forces_only_at_old:
-            joints.update(jp.names.values())
+            value = float(load["v"])
+            if int(load["type"]) != 1:
+                add(str(load["pattern"]), ref, zero, g.scale(vec, value))
+            else:
+                at = g.add(change.old_xi, g.scale(axis, shift + float(load["d"])))
+                add(str(load["pattern"]), at, g.scale(vec, value), zero)
+    positions = _point_positions(plan)
+    joints = {jp.joint for jp in plan.joints}
+    if not joint_forces_only_at_old:
+        joints.update(name for jp in plan.joints for name in jp.names.values())
     for point in sorted(joints):
         for row in etabs.point_forces(point):   # a deleted point reads as no forces
             if row["csys"].strip().lower() != "global":
                 continue
-            for k in range(3):
-                totals[row["pattern"]][k] += row["values"][k]
+            v = row["values"]
+            add(row["pattern"], positions[point], (v[0], v[1], v[2]), (v[3], v[4], v[5]))
     return {k: [round(v, 6) for v in vec] for k, vec in totals.items()}
 
 
 def _checks(etabs: Etabs, plan: Plan, snapshot: Snapshot, result: BuildResult,
-            before: Dict[str, List[float]], after: Dict[str, List[float]]) -> None:
+            before: Dict[str, List[float]], after: Dict[str, List[float]], ref: g.Vec) -> None:
     points = etabs.all_points()
     frames = {row["name"]: row for row in etabs.all_frames()}
 
@@ -389,18 +514,29 @@ def _checks(etabs: Etabs, plan: Plan, snapshot: Snapshot, result: BuildResult,
         result.checks.append(("old joint points carry no members", not attached,
                               "none left" if not attached else ", ".join(attached[:10])))
 
+    positions = _point_positions(plan)
+    added: Dict[str, List[float]] = defaultdict(lambda: [0.0] * 6)
+    for pattern, point, force in result.added_self_weight_at:
+        lever = g.cross(g.sub(positions[point], ref), (0.0, 0.0, -force))
+        row = added[pattern]
+        row[2] -= force
+        for k in range(3):
+            row[3 + k] += lever[k]
+    arm = max([1.0] + [max(jp.box.width, jp.box.height) for jp in plan.joints])
     worst, worst_pattern = 0.0, ""
-    for pattern in sorted(set(before) | set(after) | set(result.added_self_weight)):
-        b = before.get(pattern, [0.0, 0.0, 0.0])
-        a = after.get(pattern, [0.0, 0.0, 0.0])
-        added = result.added_self_weight.get(pattern, 0.0)
-        expected = [b[0], b[1], b[2] - added]
-        scale = max(1.0, max(abs(v) for v in expected))
-        diff = max(abs(a[k] - expected[k]) for k in range(3)) / scale
+    for pattern in sorted(set(before) | set(after) | set(added)):
+        b = before.get(pattern, [0.0] * 6)
+        a = after.get(pattern, [0.0] * 6)
+        s = added.get(pattern, [0.0] * 6)
+        expected = [b[k] + s[k] for k in range(6)]
+        force_scale = max(1.0, max(abs(v) for v in expected[:3]))
+        moment_scale = max(force_scale * arm, max(abs(v) for v in expected[3:]))
+        diff = max(max(abs(a[k] - expected[k]) for k in range(3)) / force_scale,
+                   max(abs(a[k] - expected[k]) for k in range(3, 6)) / moment_scale)
         if diff > worst:
             worst, worst_pattern = diff, pattern
     text = f"largest relative difference {worst:.1e}" + (f" ({worst_pattern})" if worst_pattern else "")
-    result.checks.append(("applied loads kept: member loads + joint loads = before"
+    result.checks.append(("applied loads kept, forces and moments: member loads + joint loads = before"
                           + (" + removed self-weight" if plan.settings.keep_loads_and_mass else ""),
                           worst < 1e-6, text))
 

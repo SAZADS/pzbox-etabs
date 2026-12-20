@@ -277,13 +277,30 @@ def ring_frame_name(joint: str, a: str, b: str, limit: int = MAX_NAME_LENGTH) ->
 # --------------------------------------------------------------------------- #
 # Loads on a shortened member
 # --------------------------------------------------------------------------- #
+Piece = Tuple[float, float, float, float]   # (a, b, va, vb): linear from va at a to vb at b
+
+
 @dataclass(frozen=True)
 class LoadSplit:
     """A linear line load cut to the part of the member that remains."""
 
-    kept: Optional[Tuple[float, float, float, float]]  # (d1, d2, v1, v2) on the new member
-    lost_start: float  # resultant that fell on the removed start length
-    lost_end: float    # resultant that fell on the removed end length
+    kept: Optional[Piece]   # (d1, d2, v1, v2) on the new member, from its I end
+    lost_start: float       # resultant that fell on the removed start length
+    lost_end: float         # resultant that fell on the removed end length
+    start_piece: Optional[Piece] = None   # the removed start part, on the old axis
+    end_piece: Optional[Piece] = None     # the removed end part, on the old axis
+
+
+def piece_resultant(piece: Piece) -> float:
+    a, b, va, vb = piece
+    return 0.5 * (va + vb) * (b - a)
+
+
+def piece_first_moment(piece: Piece) -> float:
+    """Integral of q(s) * s over the piece (its moment about s = 0, per unit direction)."""
+
+    a, b, va, vb = piece
+    return (b - a) / 6.0 * (va * (2.0 * a + b) + vb * (a + 2.0 * b))
 
 
 def split_line_load(
@@ -293,7 +310,7 @@ def split_line_load(
 
     Distances are measured on the old member from its I end. The member now
     runs from ``keep_from`` to ``keep_to`` on that axis. The returned ``kept``
-    part is measured from the new I end.
+    part is measured from the new I end; the removed parts stay on the old axis.
     """
 
     if d2 < d1:
@@ -305,17 +322,115 @@ def split_line_load(
             return v1
         return v1 + (v2 - v1) * (x - d1) / span
 
-    def resultant(a: float, b: float) -> float:
+    def piece(a: float, b: float) -> Optional[Piece]:
         a, b = max(a, d1), min(b, d2)
         if b <= a:
-            return 0.0
-        return 0.5 * (value(a) + value(b)) * (b - a)
+            return None
+        return (a, b, value(a), value(b))
 
-    lost_start = resultant(-math.inf, keep_from)
-    lost_end = resultant(keep_to, math.inf)
+    start = piece(-math.inf, keep_from)
+    end = piece(keep_to, math.inf)
     a, b = max(d1, keep_from), min(d2, keep_to)
     kept = None if b <= a else (a - keep_from, b - keep_from, value(a), value(b))
-    return LoadSplit(kept=kept, lost_start=lost_start, lost_end=lost_end)
+    return LoadSplit(kept=kept,
+                     lost_start=0.0 if start is None else piece_resultant(start),
+                     lost_end=0.0 if end is None else piece_resultant(end),
+                     start_piece=start, end_piece=end)
+
+
+# Directions in which ETABS gives a line load per unit of projected length.
+PROJECTED_DIRECTIONS: Dict[int, Vec] = {
+    7: (1.0, 0.0, 0.0), 8: (0.0, 1.0, 0.0), 9: (0.0, 0.0, 1.0), 11: (0.0, 0.0, 1.0),
+}
+
+
+def projection_factor(direction: int, axis: Sequence[float]) -> float:
+    """Share of a line load that acts per unit of the member's own length.
+
+    ETABS gives a line load in a projected direction (X, Y or Z projected,
+    gravity projected) per unit of the member's length projected onto the
+    plane normal to the load, so along the member it acts times
+    sqrt(1 - (axis . load direction)^2): fully on a beam under projected
+    gravity, not at all on a column. Other directions: 1.
+    """
+
+    load = PROJECTED_DIRECTIONS.get(int(direction))
+    if load is None:
+        return 1.0
+    c = dot(unit(axis), load)
+    return math.sqrt(max(0.0, 1.0 - c * c))
+
+
+# --------------------------------------------------------------------------- #
+# Loads on a removed length, shared by the box points on that line
+# --------------------------------------------------------------------------- #
+def axis_stations(
+    points: Iterable[Tuple[str, Sequence[float]]], start: Sequence[float], axis: Sequence[float],
+    tol: float = 1.0,
+) -> List[Tuple[float, str]]:
+    """The points that lie on the line through ``start`` along ``axis``.
+
+    Returns (distance along ``axis`` from ``start``, tag) pairs, sorted.
+    """
+
+    axis = unit(axis)
+    out = []
+    for tag, xyz in points:
+        rel = sub(xyz, start)
+        s = dot(rel, axis)
+        if norm(sub(rel, scale(axis, s))) <= tol:
+            out.append((s, tag))
+    return sorted(out)
+
+
+def line_load_shares(
+    stations: Sequence[Tuple[float, str]], piece: Piece, tol: float = 1.0e-3
+) -> Optional[Dict[str, float]]:
+    """Point forces at ``stations`` statically equal to a linear line load.
+
+    The load runs from ``va`` at ``a`` to ``vb`` at ``b`` on the same axis as
+    the stations. It is cut at every station inside it, and each piece goes to
+    the two stations around it by the lever rule, so the forces have the
+    load's total and its moment about any point. Returns {tag: force}, or None
+    when part of the load lies outside the stations.
+    """
+
+    a, b, va, vb = piece
+    if b < a:
+        a, b, va, vb = b, a, vb, va
+    if len(stations) < 2 or a < stations[0][0] - tol or b > stations[-1][0] + tol:
+        return None
+    span = b - a
+
+    def value(x: float) -> float:
+        return va if span <= 0.0 else va + (vb - va) * (x - a) / span
+
+    out: Dict[str, float] = {}
+    for (s0, t0), (s1, t1) in zip(stations, stations[1:]):
+        lo, hi = max(a, s0), min(b, s1)
+        if hi <= lo or s1 - s0 <= tol:
+            continue
+        part = (lo, hi, value(lo), value(hi))
+        total = piece_resultant(part)
+        at_far = (piece_first_moment(part) - total * s0) / (s1 - s0)
+        out[t1] = out.get(t1, 0.0) + at_far
+        out[t0] = out.get(t0, 0.0) + total - at_far
+    return out
+
+
+def point_load_shares(
+    stations: Sequence[Tuple[float, str]], d: float, tol: float = 1.0e-3
+) -> Optional[Dict[str, float]]:
+    """Shares of a point load at ``d`` for the two stations around it (lever rule)."""
+
+    if len(stations) < 2 or d < stations[0][0] - tol or d > stations[-1][0] + tol:
+        return None
+    d = min(max(d, stations[0][0]), stations[-1][0])
+    for (s0, t0), (s1, t1) in zip(stations, stations[1:]):
+        if s0 <= d <= s1 and s1 - s0 > tol:
+            t = (d - s0) / (s1 - s0)
+            return {t0: 1.0 - t, t1: t}
+    return None
 
 
 # --------------------------------------------------------------------------- #

@@ -88,7 +88,10 @@ def write_reports(plan: Plan, snapshot: Snapshot, result: Optional[BuildResult],
             "member_assignment_changes": result.changes_to_members,
             "warnings": result.warnings,
             "checks": [{"check": c, "passed": ok, "detail": d} for c, ok, d in result.checks],
-            "load_totals_N": result.load_totals,
+            "load_totals": {"units": "N and N-mm, global axes",
+                            "components": ["FX", "FY", "FZ", "MX", "MY", "MZ"],
+                            "moments_about": "the mean of the boxed joints' coordinates",
+                            **result.load_totals},
             "self_weight_kept_N": result.added_self_weight,
         }
     paths["json"].write_text(json.dumps(data, indent=2), encoding="utf-8")

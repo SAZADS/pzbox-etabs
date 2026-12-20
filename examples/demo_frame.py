@@ -112,7 +112,7 @@ def build_demo(etabs: Etabs, path: str) -> None:
     try:
         (source,) = ret(sap.SourceMass.GetDefault(""), "SourceMass.GetDefault")
         ret(sap.SourceMass.SetMassSource(source, True, True, True, True, 1, ["SDL"], [1.0]), "SetMassSource")
-    except EtabsError:   # a new model has one unnamed mass source
+    except (EtabsError, AttributeError):   # ETABS 22's API has no SourceMass object
         ret(sap.PropMaterial.SetMassSource_1(True, True, True, 1, ["SDL"], [1.0]), "SetMassSource_1")
 
     # Planar analysis and nine eigen modes.

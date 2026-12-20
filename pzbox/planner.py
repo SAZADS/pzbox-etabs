@@ -165,7 +165,8 @@ def plan_boxes(snap: Snapshot, settings: Settings) -> Plan:
     if placement == g.CENTRED and plans:
         warnings.append(
             "Centred placement: each original joint point is removed after its "
-            "loads, masses, diaphragm and groups move to the box's N point."
+            "loads, masses, diaphragm and groups move to the two box points at its "
+            "level (W and E), half each."
         )
     return Plan(
         settings=settings,
