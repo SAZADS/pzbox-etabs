@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+# built and written on each machine
+plugin/*.dll
+plugin/*.ini
+# ETABS models and reports
+*.EDB
+*.edb
+*.$et
+*.$ET
+*.ebk
+*.LOG
+*_pzbox*.json
+*_pzbox*.csv
+*_pzbox*.md
+# release builds
+dist/
+*.zip
